@@ -102,6 +102,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             self.connection = nil
             self.listener?.cancel()
             self.listener = nil
+            self.listenerReady = false
             self.isReady = false
             self.isSending = false
         }
@@ -206,10 +207,11 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func best60Format(_ device: AVCaptureDevice) -> AVCaptureDevice.Format? {
-        // Prefer the HIGHEST resolution that still does 60fps, up to 1280 wide — more real pixels on
-        // the face = better tracking AND a sharper preview. (The old code picked the SMALLEST 60fps
-        // format, which is needlessly low-res.) Capped at 1280 so the per-frame JPEG encode keeps a
-        // solid 60fps send; falls back to the smallest 60fps format if nothing is <= 1280.
+        // Prefer the HIGHEST resolution that still does 60fps, up to 1920 wide (1080p) — more real
+        // pixels on the face = steadier tracking AND a sharper preview. (The old code picked the
+        // SMALLEST 60fps format, which is needlessly low-res.) Capped at 1920 so the per-frame JPEG
+        // encode still sustains 60fps; 4K@60 would be too heavy. Falls back to the smallest 60fps
+        // format if nothing is <= 1920. The back camera will pick 1080p60; the front whatever it can.
         var best: AVCaptureDevice.Format?
         var bestWidth = 0
         var fallback: AVCaptureDevice.Format?
@@ -218,7 +220,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let w = Int(dims.width)
             for range in format.videoSupportedFrameRateRanges where range.maxFrameRate >= 60.0 {
-                if w <= 1280 && w > bestWidth { bestWidth = w; best = format }
+                if w <= 1920 && w > bestWidth { bestWidth = w; best = format }
                 if w < fallbackWidth { fallbackWidth = w; fallback = format }
             }
         }
@@ -257,6 +259,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     // NWConnection sometimes doesn't surface the prompt; browsing for a Bonjour
     // service reliably does. If denied, the Wi-Fi connection silently stalls —
     // this makes sure the user gets the prompt (then enable it in Settings).
+    private var listenerReady = false            // USB: is our TCP listener actually up?
     private var permBrowser: NWBrowser?
     private func pokeLocalNetworkPermission() {
         let browser = NWBrowser(for: .bonjour(type: "_http._tcp", domain: nil), using: NWParameters())
@@ -272,6 +275,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     // frames down the accepted connection.
     private func startServer(port: UInt16) {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        listenerReady = false
         let tcp = NWProtocolTCP.Options(); tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
         params.allowLocalEndpointReuse = true
@@ -285,9 +289,13 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             guard let self = self else { return }
             switch state {
             case .ready:
+                self.listenerReady = true
                 DispatchQueue.main.async { self.onStatus?("USB ready on \(port) — waiting for PC") }
             case .failed(let err):
+                self.listenerReady = false
                 DispatchQueue.main.async { self.onStatus?("USB listener failed: \(err)") }
+            case .cancelled:
+                self.listenerReady = false
             default: break
             }
         }
@@ -326,10 +334,16 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             if Date().timeIntervalSince(self.lastConnected) < 3.5 { return }
             self.lastConnected = Date()
             if self.useUsb {
+                // USB: WE are the server. A listener that is up with no client yet is
+                // perfectly healthy — waiting is the normal state. Rebuilding it here on a
+                // timer used to fight the PC's own retry loop (which also recycled its
+                // iproxy tunnel every few seconds), so the two ends kept tearing down their
+                // halves and could only meet by luck. Only rebuild a listener that is DEAD.
+                if self.listenerReady { return }
                 self.connection?.cancel(); self.connection = nil
                 self.listener?.cancel();   self.listener = nil
                 self.startServer(port: self.streamPort)
-                DispatchQueue.main.async { self.onStatus?("USB: refreshing connection…") }
+                DispatchQueue.main.async { self.onStatus?("USB: restarting listener…") }
             } else {
                 self.connection?.cancel(); self.connection = nil
                 self.setupConnection(ip: self.streamIp, port: self.streamPort)
