@@ -64,8 +64,11 @@ class _TrackerScreenState extends State<TrackerScreen> {
   Socket? _tcpClientSocket;
 
   // ADDED: camera-stream mode (native 60fps streamer, driven over a MethodChannel)
-  bool _cameraMode =
-      false; // when true, stream camera frames instead of ARKit pose
+  // Camera -> PC is the ONLY mode now. The old top-level Wi-Fi/USB chips drove the
+  // ARKit pose path and duplicated the camera transport selector below - tapping the
+  // top-level USB chip silently dropped you OUT of camera mode, so "Camera then USB"
+  // could leave nothing listening on 4243 at all.
+  final bool _cameraMode = true;
   bool _camUsbMode = false; // within camera mode: USB (true) or Wi-Fi (false)
   bool _camUseBack = false; // camera lens: back (real optical zoom + better sensor) vs front
   double _camZoom = 1.0; // sensor zoom factor (back lens benefits most)
@@ -145,8 +148,12 @@ class _TrackerScreenState extends State<TrackerScreen> {
     }
     final savedBack = prefs.getBool('saved_cam_back');
     final savedZoom = prefs.getDouble('saved_cam_zoom');
+    final savedCamUsb = prefs.getBool('saved_cam_usb');
     if (savedBack != null) _camUseBack = savedBack;
     if (savedZoom != null) _camZoom = savedZoom;
+    // Remember the transport too - this used to reset to Wi-Fi on every launch, so a
+    // USB user silently started in Wi-Fi mode (nothing listening for the PC to dial).
+    if (savedCamUsb != null) _camUsbMode = savedCamUsb;
   }
 
   Future<void> _saveSettings() async {
@@ -155,6 +162,7 @@ class _TrackerScreenState extends State<TrackerScreen> {
     await prefs.setString('saved_port', _portController.text.trim());
     await prefs.setBool('saved_60fps', _is60fpsMode);
     await prefs.setBool('saved_cam_back', _camUseBack);
+    await prefs.setBool('saved_cam_usb', _camUsbMode);
     await prefs.setDouble('saved_cam_zoom', _camZoom);
   }
 
@@ -403,15 +411,6 @@ class _TrackerScreenState extends State<TrackerScreen> {
     );
   }
 
-  // ADDED: switch connection mode (Wi-Fi / USB / Camera). Blocked while live.
-  void _setMode({required bool usb, required bool camera}) {
-    if (_streaming) return;
-    setState(() {
-      _isUsbMode = usb;
-      _cameraMode = camera;
-    });
-  }
-
   @override
   Widget build(BuildContext context) {
     // ARKit camera is only needed for the pose modes, not the camera-stream mode.
@@ -498,127 +497,69 @@ class _TrackerScreenState extends State<TrackerScreen> {
                     const SizedBox(height: 20),
                     if (!_showCamera) ...[
                       if (!_streaming) ...[
-                        // --- connection mode: Wi-Fi / USB / Camera ---
+                          // --- camera transport: Wi-Fi vs USB ---
+                        const SizedBox(height: 10),
                         Row(
                           children: [
+                            const Text('Stream over:',
+                                style: TextStyle(
+                                    color: Colors.grey, fontSize: 13)),
+                            const SizedBox(width: 12),
                             Expanded(
                               child: ChoiceChip(
                                 label: const Center(child: Text('Wi-Fi')),
-                                selected: !_isUsbMode && !_cameraMode,
+                                selected: !_camUsbMode,
                                 onSelected: (_) =>
-                                    _setMode(usb: false, camera: false),
+                                    setState(() => _camUsbMode = false),
                               ),
                             ),
                             const SizedBox(width: 10),
                             Expanded(
                               child: ChoiceChip(
                                 label: const Center(child: Text('USB')),
-                                selected: _isUsbMode && !_cameraMode,
+                                selected: _camUsbMode,
                                 onSelected: (_) =>
-                                    _setMode(usb: true, camera: false),
+                                    setState(() => _camUsbMode = true),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            const Text('Lens:',
+                                style: TextStyle(
+                                    color: Colors.grey, fontSize: 13)),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: ChoiceChip(
+                                label: const Center(child: Text('Front')),
+                                selected: !_camUseBack,
+                                onSelected: (_) =>
+                                    setState(() => _camUseBack = false),
                               ),
                             ),
                             const SizedBox(width: 10),
                             Expanded(
                               child: ChoiceChip(
-                                label: const Center(child: Text('Camera → PC')),
-                                selected: _cameraMode,
+                                label:
+                                    const Center(child: Text('Back (zoom)')),
+                                selected: _camUseBack,
                                 onSelected: (_) =>
-                                    _setMode(usb: false, camera: true),
+                                    setState(() => _camUseBack = true),
                               ),
                             ),
                           ],
                         ),
-                        if (!_cameraMode) ...[
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: ChoiceChip(
-                                  label:
-                                      const Center(child: Text('Adaptive FPS')),
-                                  selected: !_is60fpsMode,
-                                  onSelected: (val) =>
-                                      setState(() => _is60fpsMode = false),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: ChoiceChip(
-                                  label: const Center(
-                                      child: Text('Unthrottled 60 FPS')),
-                                  selected: _is60fpsMode,
-                                  onSelected: (val) =>
-                                      setState(() => _is60fpsMode = true),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ] else ...[
-                          // --- camera transport: Wi-Fi vs USB ---
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              const Text('Stream over:',
-                                  style: TextStyle(
-                                      color: Colors.grey, fontSize: 13)),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: ChoiceChip(
-                                  label: const Center(child: Text('Wi-Fi')),
-                                  selected: !_camUsbMode,
-                                  onSelected: (_) =>
-                                      setState(() => _camUsbMode = false),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: ChoiceChip(
-                                  label: const Center(child: Text('USB')),
-                                  selected: _camUsbMode,
-                                  onSelected: (_) =>
-                                      setState(() => _camUsbMode = true),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              const Text('Lens:',
-                                  style: TextStyle(
-                                      color: Colors.grey, fontSize: 13)),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: ChoiceChip(
-                                  label: const Center(child: Text('Front')),
-                                  selected: !_camUseBack,
-                                  onSelected: (_) =>
-                                      setState(() => _camUseBack = false),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: ChoiceChip(
-                                  label:
-                                      const Center(child: Text('Back (zoom)')),
-                                  selected: _camUseBack,
-                                  onSelected: (_) =>
-                                      setState(() => _camUseBack = true),
-                                ),
-                              ),
-                            ],
-                          ),
-                          Text(
-                            _camUseBack
-                                ? 'Back lens: real optical zoom + better sensor — mount the phone with its back facing you.'
-                                : 'Front lens: digital zoom only (no extra detail).',
-                            style: TextStyle(
-                                color: Colors.grey.withValues(alpha: 0.7),
-                                fontSize: 11),
-                          ),
-                        ],
-                      ],
+                        Text(
+                          _camUseBack
+                              ? 'Back lens: real optical zoom + better sensor — mount the phone with its back facing you.'
+                              : 'Front lens: digital zoom only (no extra detail).',
+                          style: TextStyle(
+                              color: Colors.grey.withValues(alpha: 0.7),
+                              fontSize: 11),
+                        ),
+                    ],
                       const SizedBox(height: 20),
                       if (_cameraMode) ...[
                         // --- camera-stream info panel ---
