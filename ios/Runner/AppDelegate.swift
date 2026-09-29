@@ -5,6 +5,7 @@ import Network
 import CoreImage
 import CoreMedia
 import CoreVideo
+import CoreMotion
 
 // =============================================================================
 //  CameraStreamer — STRICT 60fps front‑camera streamer.
@@ -35,6 +36,19 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var streamIp = ""
     private var streamPort: UInt16 = 4243
 
+    // Stream orientation follows the phone's PHYSICAL orientation, read from the accelerometer.
+    // UIDevice rotation events are not enough: iOS stops posting them while Portrait Orientation
+    // Lock is on (a very common setting), which left locked phones streaming the wrong way round.
+    private let motion = CMMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue(); q.maxConcurrentOperationCount = 1; q.name = "simtrack.motion"; return q
+    }()
+    private var physOrientation: UIDeviceOrientation = .unknown   // motionQueue only
+    private var candidate: UIDeviceOrientation = .unknown         // motionQueue only
+    private var candidateSince = Date()                           // motionQueue only
+    private var currentVO: AVCaptureVideoOrientation = .landscapeRight   // camQueue only
+    private var usingRotationEvents = false                       // fallback path active
+
     private var frameCount = 0
     private var lastFps = Date()
     private var capturedCount = 0          // frames the camera delivered (alive even if not connected)
@@ -53,13 +67,8 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         camPosition = position
         zoomFactor = zoom
         self.lockAEAF = lockAEAF
-        // follow the phone's physical orientation so landscape streams upright
-        DispatchQueue.main.async {
-            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-            NotificationCenter.default.addObserver(self, selector: #selector(self.orientationChanged),
-                name: UIDevice.orientationDidChangeNotification, object: nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.orientationChanged() }
-        }
+        // follow the phone's physical orientation so the stream is always upright (landscape by default)
+        startOrientationTracking()
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             guard granted else { DispatchQueue.main.async { self.onStopped?() }; return }
@@ -83,15 +92,52 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
     @objc private func orientationChanged() {
-        let dev = UIDevice.current.orientation
-        camQueue.async { self.setVideoOrientation(self.videoOrientation(for: dev)) }
+        let vo = videoOrientation(for: UIDevice.current.orientation)
+        camQueue.async { self.currentVO = vo; self.setVideoOrientation(vo) }
+    }
+
+    private func startOrientationTracking() {
+        guard motion.isAccelerometerAvailable else {
+            // Fallback: UIDevice rotation events (these do NOT fire under Portrait Orientation Lock).
+            usingRotationEvents = true
+            DispatchQueue.main.async {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                NotificationCenter.default.addObserver(self, selector: #selector(self.orientationChanged),
+                    name: UIDevice.orientationDidChangeNotification, object: nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.orientationChanged() }
+            }
+            return
+        }
+        motionQueue.addOperation { self.physOrientation = .unknown; self.candidate = .unknown }
+        motion.accelerometerUpdateInterval = 0.1
+        motion.startAccelerometerUpdates(to: motionQueue) { [weak self] data, _ in
+            guard let self = self, let a = data?.acceleration else { return }
+            // At rest the reading is gravity (1 g, pointing down in device axes). A phone lying
+            // flat says nothing about rotation, and ~45 degrees is ambiguous: keep what we have.
+            guard abs(a.z) < 0.8 else { return }
+            let o: UIDeviceOrientation
+            if abs(a.x) > abs(a.y) + 0.15      { o = a.x > 0 ? .landscapeRight : .landscapeLeft }
+            else if abs(a.y) > abs(a.x) + 0.15 { o = a.y > 0 ? .portraitUpsideDown : .portrait }
+            else { return }
+            let now = Date()
+            if o != self.candidate { self.candidate = o; self.candidateSince = now; return }
+            // ~0.3 s of agreement first, so a bump or a quick tilt doesn't flip the stream
+            guard o != self.physOrientation, now.timeIntervalSince(self.candidateSince) >= 0.3 else { return }
+            self.physOrientation = o
+            let vo = self.videoOrientation(for: o)
+            self.camQueue.async { self.currentVO = vo; self.setVideoOrientation(vo) }
+        }
     }
 
     func stop() {
         streaming = false
-        DispatchQueue.main.async {
-            NotificationCenter.default.removeObserver(self, name: UIDevice.orientationDidChangeNotification, object: nil)
-            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        motion.stopAccelerometerUpdates()
+        if usingRotationEvents {
+            usingRotationEvents = false
+            DispatchQueue.main.async {
+                NotificationCenter.default.removeObserver(self, name: UIDevice.orientationDidChangeNotification, object: nil)
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            }
         }
         camQueue.async {
             self.watchdog?.cancel(); self.watchdog = nil
@@ -169,7 +215,9 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         session.commitConfiguration()
 
-        setVideoOrientation(.landscapeRight)       // default landscape; the observer refines it live
+        // Last known physical orientation (landscape until the accelerometer has decided). The
+        // output connection only exists from here on, so an earlier decision is applied now.
+        setVideoOrientation(currentVO)
 
         if useUsb {
             startServer(port: port)                 // USB: PC dials us via iproxy
