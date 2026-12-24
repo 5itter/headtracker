@@ -6,6 +6,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import CoreMotion
+import ImageIO
 
 // =============================================================================
 //  CameraStreamer — STRICT 60fps front‑camera streamer.
@@ -53,6 +54,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var lastFps = Date()
     private var capturedCount = 0          // frames the camera delivered (alive even if not connected)
     private var lastCapReport = Date()
+    private var timing: TimingTest?        // test branch only: nil unless "Timing log" is on in iOS Settings
 
     var onFps: ((Int) -> Void)?            // frames SENT to the PC per second
     var onStopped: (() -> Void)?
@@ -197,6 +199,9 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: camQueue)
+        // Test branch only. Off by default: then nothing below runs and frames go to captureOutput as always.
+        timing = UserDefaults.standard.bool(forKey: "timing_log") ? TimingTest(self) : nil
+        if let timing = timing { output.setSampleBufferDelegate(timing, queue: camQueue) }
         if session.canAddOutput(output) { session.addOutput(output) }
 
         // pick + lock a 60fps-capable format INSIDE the configuration (correct order)
@@ -476,6 +481,251 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             frameCount = 0
             lastFps = now
             DispatchQueue.main.async { self.onFps?(fps) }
+        }
+    }
+}
+
+// =============================================================================
+//  TimingTest: measures where a frame's time goes on the phone. TEST BRANCH ONLY.
+//
+//  Off (the default): no object of this class exists and CameraStreamer.captureOutput runs unchanged.
+//  On: frames go to timedFrame() below, a copy of captureOutput with clock readings. The picture and
+//  the protocol stay the same; a record follows the JPEG's end marker, inside the 4-byte length.
+//
+//  Everything here runs on camQueue. A trailer is one or two blocks, little-endian. Block header:
+//    "STLG", UInt8 version (1), UInt8 kind, UInt16 length of the whole block.
+//  Kind 1 = frame (128 bytes, every frame; layout in frameBlock).
+//  Kind 2 = state (UTF-8 text, key=value lines, about once a second; made after a send, sent with the
+//  next frame, so it never delays the frame it was read on).
+//  Times are seconds on the phone's host clock (Double). No names or device identifiers are logged.
+// =============================================================================
+private final class TimingTest: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private weak var streamer: CameraStreamer?
+    private static var runs: UInt32 = 0
+
+    let run: UInt32                         // camera starts since the app was opened
+    var sent: UInt32 = 0                    // frames handed to the network
+    var captured: UInt32 = 0                // frames iOS delivered
+    var skipped: UInt32 = 0                 // delivered while the previous send wasn't accepted yet
+    var dropLate: UInt32 = 0                // dropped by iOS: our callback was still busy
+    var dropBuffers: UInt32 = 0             // dropped by iOS: out of buffers
+    var dropOther: UInt32 = 0               // dropped by iOS: discontinuity or unknown
+    var acceptedAt = 0.0                    // when an earlier send was accepted, and which one it was
+    var acceptedFrame: UInt32 = 0
+    var stateAt = -1.0
+    var state: Data?                        // waiting to go out with the next frame
+
+    init(_ streamer: CameraStreamer) {
+        TimingTest.runs += 1
+        run = TimingTest.runs
+        self.streamer = streamer
+        super.init()
+    }
+
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        streamer?.timedFrame(sampleBuffer, from: connection, log: self)
+    }
+
+    func captureOutput(_ output: AVCaptureOutput,
+                       didDrop sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        let reason = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
+                                     attachmentModeOut: nil) as? String
+        if reason == kCMSampleBufferDroppedFrameReason_FrameWasLate as String { dropLate += 1 }
+        else if reason == kCMSampleBufferDroppedFrameReason_OutOfBuffers as String { dropBuffers += 1 }
+        else { dropOther += 1 }
+    }
+
+    static func now() -> Double { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) }
+
+    static func block(kind: UInt8, body: Data) -> Data {
+        var d = Data("STLG".utf8)
+        d.append(1)
+        d.append(kind)
+        d.addLE(UInt16(8 + body.count))
+        d.append(body)
+        return d
+    }
+
+    // Offsets include the 8-byte block header.
+    func frameBlock(raw: Double, host: Double, entry: Double, drawn: Double, previewed: Double, encoded: Double,
+                    jpegBytes: Int, preview: Bool, device: AVCaptureDevice?) -> Data {
+        let exposure: Double = device.map { CMTimeGetSeconds($0.exposureDuration) } ?? -1
+        let iso: Float = device?.iso ?? -1
+        let offset: Float = device?.exposureTargetOffset ?? 0
+        var b = Data(capacity: 120)
+        b.addLE(run)                                                          //   8
+        b.addLE(sent)                                                         //  12
+        b.addLE(captured)                                                     //  16
+        b.addLE(skipped)                                                      //  20
+        b.addLE(dropLate)                                                     //  24
+        b.addLE(dropBuffers)                                                  //  28
+        b.addLE(dropOther)                                                    //  32
+        b.addLE(acceptedFrame)                                                //  36
+        b.addLE(raw.bitPattern)                                               //  40 capture time, session clock
+        b.addLE(host.bitPattern)                                              //  48 the same on the host clock (NaN = unknown)
+        b.addLE(entry.bitPattern)                                             //  56 callback entered
+        b.addLE(drawn.bitPattern)                                             //  64 createCGImage done
+        b.addLE(previewed.bitPattern)                                         //  72 preview block done (or skipped)
+        b.addLE(encoded.bitPattern)                                           //  80 JPEG done
+        b.addLE(acceptedAt.bitPattern)                                        //  88 send of acceptedFrame accepted
+        b.addLE(exposure.bitPattern)                                          //  96 exposure in use, s
+        b.addLE(iso.bitPattern)                                               // 104
+        b.addLE(offset.bitPattern)                                            // 108
+        b.addLE(UInt32(jpegBytes))                                            // 112
+        b.addLE(UInt32(preview ? 1 : 0))                                      // 116
+        b.addLE(TimingTest.now().bitPattern)                                  // 120 record made, just before the send
+        return TimingTest.block(kind: 1, body: b)
+    }
+
+    func stateBlock(device: AVCaptureDevice, connection: AVCaptureConnection, output: AVCaptureVideoDataOutput,
+                    sampleBuffer: CMSampleBuffer, quality: CGFloat, usb: Bool, previewOn: Bool) -> Data {
+        var u = utsname()
+        uname(&u)
+        let model = withUnsafeBytes(of: &u.machine) { raw -> String in
+            return String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        let f = device.activeFormat
+        let dims = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+        let exif = CMGetAttachment(sampleBuffer, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil) as? [String: Any]
+        let exifExposure = exif?[kCGImagePropertyExifExposureTime as String] as? Double
+        let formats = output.availableVideoPixelFormatTypes.map { String($0, radix: 16) }.joined(separator: ",")
+        let rates = f.videoSupportedFrameRateRanges.map { "\($0.minFrameRate)-\($0.maxFrameRate)" }.joined(separator: ",")
+        var t: [String] = []
+        t.append("run=\(run)")
+        t.append("model=\(model)")
+        t.append("os=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+        t.append("heat=\(ProcessInfo.processInfo.thermalState.rawValue)")
+        t.append("pressure=\(device.systemPressureState.level.rawValue)")
+        t.append("pressure_factors=\(device.systemPressureState.factors.rawValue)")
+        t.append("exposure_s=\(CMTimeGetSeconds(device.exposureDuration))")
+        t.append("exposure_mode=\(device.exposureMode.rawValue)")
+        t.append("exif_exposure_s=\(exifExposure ?? -1)")
+        t.append("hdr_on=\(device.isVideoHDREnabled)")
+        t.append("hdr_auto=\(device.automaticallyAdjustsVideoHDREnabled)")
+        t.append("hdr_supported=\(f.isVideoHDRSupported)")
+        t.append("color_space=\(device.activeColorSpace.rawValue)")
+        t.append("size=\(dims.width)x\(dims.height)")
+        t.append("format=\(String(CMFormatDescriptionGetMediaSubType(f.formatDescription), radix: 16))")
+        t.append("fov=\(f.videoFieldOfView)")
+        t.append("binned=\(f.isVideoBinned)")
+        t.append("rates=\(rates)")
+        t.append("frame_min_s=\(CMTimeGetSeconds(device.activeVideoMinFrameDuration))")
+        t.append("frame_max_s=\(CMTimeGetSeconds(device.activeVideoMaxFrameDuration))")
+        t.append("zoom=\(device.videoZoomFactor)")
+        t.append("lens=\(device.lensPosition)")
+        t.append("back=\(device.position == .back)")
+        t.append("orientation=\(connection.videoOrientation.rawValue)")
+        t.append("stabilization=\(connection.activeVideoStabilizationMode.rawValue)")
+        t.append("output_formats=\(formats)")
+        t.append("quality=\(quality)")
+        t.append("usb=\(usb)")
+        t.append("preview=\(previewOn)")
+        return TimingTest.block(kind: 2, body: Data(t.joined(separator: "\n").utf8))
+    }
+}
+
+private extension Data {
+    mutating func addLE<T: FixedWidthInteger>(_ value: T) {
+        var v = value.littleEndian
+        Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
+    }
+}
+
+extension CameraStreamer {
+    // Copy of captureOutput with clock readings. Keep the steps and their order identical to it.
+    fileprivate func timedFrame(_ sampleBuffer: CMSampleBuffer, from avConnection: AVCaptureConnection, log: TimingTest) {
+        let entry = TimingTest.now()
+        guard streaming, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        log.captured += 1
+
+        capturedCount += 1
+        let capNow = Date()
+        if capNow.timeIntervalSince(lastCapReport) >= 1.0 {
+            let cfps = capturedCount; capturedCount = 0; lastCapReport = capNow
+            let ready = isReady
+            DispatchQueue.main.async {
+                self.onStatus?(ready ? "TEST timing log ON: streaming \(cfps)fps to PC"
+                                     : "TEST timing log ON: camera live \(cfps)fps, connecting to PC…")
+            }
+        }
+
+        let nowTs = Date()
+        if isReady && isSending { log.skipped += 1 }
+        let streamDue  = isReady && !isSending
+        let previewDue = previewEnabled && nowTs.timeIntervalSince(lastPreview) >= 0.08   // ~12fps preview
+        guard streamDue || previewDue else { return }
+
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+        let uiImage = UIImage(cgImage: cgImage)
+        let drawn = TimingTest.now()
+
+        if previewDue {
+            lastPreview = nowTs
+            let targetW: CGFloat = 640
+            let s = min(1.0, targetW / max(uiImage.size.width, 1))
+            let previewImg: UIImage
+            if s < 1.0 {
+                let sz = CGSize(width: uiImage.size.width * s, height: uiImage.size.height * s)
+                let fmt = UIGraphicsImageRendererFormat.default(); fmt.scale = 1
+                previewImg = UIGraphicsImageRenderer(size: sz, format: fmt).image { _ in
+                    uiImage.draw(in: CGRect(origin: .zero, size: sz))
+                }
+            } else {
+                previewImg = uiImage
+            }
+            if let pj = previewImg.jpegData(compressionQuality: 0.55) {
+                DispatchQueue.main.async { self.onPreview?(pj) }
+            }
+        }
+        let previewed = TimingTest.now()
+
+        guard streamDue, let jpegData = uiImage.jpegData(compressionQuality: jpegQuality) else { return }
+        let encoded = TimingTest.now()
+
+        // Capture time: on the session's clock, then converted to the host clock used for all other times.
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        var clock: CMClock?
+        if #available(iOS 15.4, *) { clock = session.synchronizationClock } else { clock = session.masterClock }
+        let host = clock.map { CMTimeGetSeconds($0.convertTime(pts, to: CMClockGetHostTimeClock())) } ?? Double.nan
+
+        log.sent += 1
+        let frame = log.sent
+        var trailer = log.frameBlock(raw: CMTimeGetSeconds(pts), host: host, entry: entry, drawn: drawn,
+                                     previewed: previewed, encoded: encoded, jpegBytes: jpegData.count,
+                                     preview: previewDue, device: device)
+        if let state = log.state { trailer.append(state); log.state = nil }
+
+        var header = Data(count: 4)
+        let len = UInt32(jpegData.count + trailer.count)
+        header[0] = UInt8((len >> 24) & 0xff)
+        header[1] = UInt8((len >> 16) & 0xff)
+        header[2] = UInt8((len >> 8) & 0xff)
+        header[3] = UInt8(len & 0xff)
+
+        isSending = true
+        self.connection?.send(content: header + jpegData + trailer, completion: .contentProcessed { [weak self, weak log] _ in
+            self?.isSending = false
+            log?.acceptedAt = TimingTest.now()
+            log?.acceptedFrame = frame
+        })
+
+        frameCount += 1
+        let now = Date()
+        if now.timeIntervalSince(lastFps) >= 1.0 {
+            let fps = frameCount
+            frameCount = 0
+            lastFps = now
+            DispatchQueue.main.async { self.onFps?(fps) }
+        }
+
+        if encoded - log.stateAt >= 1.0, let dev = device {
+            log.stateAt = encoded
+            log.state = log.stateBlock(device: dev, connection: avConnection, output: output, sampleBuffer: sampleBuffer,
+                                       quality: jpegQuality, usb: useUsb, previewOn: previewEnabled)
         }
     }
 }

@@ -1,4 +1,4 @@
-name: Build iOS IPA
+name: Build iOS IPA (TEST timing)
 
 on:
   push:
@@ -31,12 +31,16 @@ jobs:
         run: |
           mkdir -p build/ios/ipa/Payload
           cp -r build/ios/Release-iphoneos/Runner.app build/ios/ipa/Payload/
+          # Test branch only: the on/off switch in iOS Settings, and a name nobody can mistake for the normal app
+          cp -r ios/TimingTest/Settings.bundle build/ios/ipa/Payload/Runner.app/
+          plutil -lint build/ios/ipa/Payload/Runner.app/Settings.bundle/Root.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName HT TEST" build/ios/ipa/Payload/Runner.app/Info.plist
           cd build/ios/ipa
-          zip -r headtracker.ipa Payload
+          zip -r headtracker-TEST-timing.ipa Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: headtracker-ipa
-          path: build/ios/ipa/headtracker.ipa
+          name: headtracker-TEST-timing
+          path: build/ios/ipa/headtracker-TEST-timing.ipa
           retention-days: 30
