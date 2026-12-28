@@ -14,7 +14,8 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 
     private let session = AVCaptureSession()
     private let output = AVCaptureVideoDataOutput()
-    private let camQueue = DispatchQueue(label: "simtrack.camera.stream")
+    // Highest priority: everything between the camera and the network happens here.
+    private let camQueue = DispatchQueue(label: "simtrack.camera.stream", qos: .userInteractive)
     private let ciContext = CIContext()          // reused across frames (creating one per frame is slow)
     private var connection: NWConnection?
     private var listener: NWListener?            // USB mode: the phone is the server

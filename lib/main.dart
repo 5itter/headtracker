@@ -780,6 +780,9 @@ class _TrackerScreenState extends State<TrackerScreen> {
                                   onPressed: () {
                                     setState(
                                         () => _screenBlackoutMode = true);
+                                    // Nobody can see the preview now, so don't make it.
+                                    _cameraChannel.invokeMethod(
+                                        'setPreview', {'enabled': false});
                                     SystemChrome.setEnabledSystemUIMode(
                                         SystemUiMode.manual,
                                         overlays: []);
@@ -895,6 +898,8 @@ class _TrackerScreenState extends State<TrackerScreen> {
                   behavior: HitTestBehavior.opaque,
                   onDoubleTap: () {
                     setState(() => _screenBlackoutMode = false);
+                    _cameraChannel.invokeMethod(
+                        'setPreview', {'enabled': _camPreviewOn});
                     SystemChrome.setEnabledSystemUIMode(
                         SystemUiMode.edgeToEdge);
                     const MethodChannel('com.headtracker.app/native')
