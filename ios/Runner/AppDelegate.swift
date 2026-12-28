@@ -7,6 +7,7 @@ import CoreMedia
 import CoreVideo
 import CoreMotion
 import ImageIO
+import Accelerate
 
 // =============================================================================
 //  CameraStreamer — STRICT 60fps front‑camera streamer.
@@ -61,6 +62,13 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var capturedCount = 0          // frames the camera delivered (alive even if not connected)
     private var lastCapReport = Date()
     private var timing: TimingLog?         // nil unless "Timing log" is on in iOS Settings (camQueue only)
+
+    // Another way to make the PC's picture (iOS Settings, "Picture path"); nil = as before. camQueue only.
+    private var fast: FastJPEG?
+    private var fastChecked = false        // its picture was found equal to the normal one, so the PC may get it
+    private var fastTries = 0
+    private var fastNote = ""              // what the last check said
+    private var picturesMade = 0
 
     var onFps: ((Int) -> Void)?            // frames SENT to the PC per second
     var onStopped: (() -> Void)?
@@ -205,10 +213,18 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         session.outputs.forEach { session.removeOutput($0) }
         if session.canAddInput(input) { session.addInput(input) }
 
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        // Options from iOS Settings (test build). Never set = as before.
+        let options = UserDefaults.standard
+        switch options.integer(forKey: "picture_path") {
+        case 1:  fast = DirectJPEG(context: ciContext)
+        default: fast = nil
+        }
+        fastChecked = false; fastTries = 0; fastNote = ""; picturesMade = 0
+
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: fast?.cameraFormat ?? kCVPixelFormatType_32BGRA]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: camQueue)
-        timing = UserDefaults.standard.bool(forKey: "timing_log") ? TimingLog() : nil
+        timing = options.bool(forKey: "timing_log") ? TimingLog() : nil
         if session.canAddOutput(output) { session.addOutput(output) }
 
         // pick + lock a 60fps-capable format INSIDE the configuration (correct order)
@@ -222,6 +238,17 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 // Zoom: crops the (high-res) sensor. On the back camera this adds REAL detail on the
                 // face since the sensor far exceeds the streamed resolution. Clamped to the format max.
                 device.videoZoomFactor = max(1.0, min(zoomFactor, fmt.videoMaxZoomFactor))
+                if options.bool(forKey: "hdr_off") {
+                    device.automaticallyAdjustsVideoHDREnabled = false
+                    if fmt.isVideoHDRSupported { device.isVideoHDREnabled = false }
+                }
+                let limit = options.integer(forKey: "exposure_limit")       // 100 = at most 1/100 s; 0 = no limit
+                if limit > 0 {
+                    let longest = CMTimeMake(value: 1, timescale: Int32(limit))
+                    if longest >= fmt.minExposureDuration && longest < device.activeMaxExposureDuration {
+                        device.activeMaxExposureDuration = longest
+                    }
+                }
                 device.unlockForConfiguration()
             } catch { }
         }
@@ -293,6 +320,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
+        if UserDefaults.standard.bool(forKey: "wifi_priority") { params.serviceClass = .interactiveVideo }
         let conn = NWConnection(host: host, port: nwPort, using: params)
         conn.stateUpdateHandler = { [weak self] state in
             guard let self = self else { return }
@@ -432,7 +460,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         if capNow.timeIntervalSince(lastCapReport) >= 1.0 {
             let cfps = capturedCount; capturedCount = 0; lastCapReport = capNow
             let ready = isReady
-            let measured = timing?.summary(fps: cfps, device: device)
+            let measured = timing?.summary(fps: cfps, device: device, path: pathText)
             DispatchQueue.main.async {
                 self.onStatus?(measured ?? (ready ? "Streaming \(cfps)fps to PC" : "Camera live \(cfps)fps — connecting to PC…"))
             }
@@ -442,7 +470,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         if isReady, let jpeg = pcJPEG(pixelBuffer) { send(jpeg, timing?.current) }
         if let timing = timing, let device = device, timing.stateDue() {
             timing.state = timing.stateBlock(device: device, connection: avConnection, output: self.output, sampleBuffer: sampleBuffer,
-                                             quality: jpegQuality, usb: useUsb, previewOn: previewEnabled)
+                                             quality: jpegQuality, usb: useUsb, previewOn: previewEnabled, path: pathText)
         }
 
         let nowTs = Date()
@@ -479,13 +507,45 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func pcJPEG(_ pixelBuffer: CVPixelBuffer) -> Data? {
+        if let fast = fast, fastChecked,
+           let jpeg = fast.jpeg(pixelBuffer, quality: jpegQuality, ready: { self.timing?.current.drawn = TimingLog.now() }) {
+            timing?.current.encoded = TimingLog.now()
+            timing?.current.path = fast.number
+            return jpeg
+        }
         // --- robust JPEG via UIImage (works every time) ---
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return nil }
         timing?.current.drawn = TimingLog.now()
         let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: jpegQuality)
         timing?.current.encoded = TimingLog.now()
+        if let normal = jpeg { tryFast(pixelBuffer, normal: normal) }
         return jpeg
+    }
+
+    /// Every half second until it passes: one picture is made both ways and the two are compared, off the
+    /// camera queue. The PC keeps getting the normal picture until then, and for good after eight failures.
+    private func tryFast(_ pixelBuffer: CVPixelBuffer, normal: Data) {
+        guard let fast = fast, !fastChecked, fastTries < 8 else { return }
+        picturesMade += 1
+        guard picturesMade % 30 == 0 else { return }
+        fastTries += 1
+        let made = fast.jpeg(pixelBuffer, quality: jpegQuality, ready: {})
+        previewQueue.async {
+            let result = compareJPEGs(made, normal)
+            self.camQueue.async {
+                guard fast === self.fast else { return }     // the camera was restarted meanwhile
+                self.fastNote = result.note
+                self.fastChecked = result.same && !result.coarser
+                if result.coarser { fast.raiseQuality() }
+            }
+        }
+    }
+
+    private var pathText: String {
+        guard let fast = fast else { return "as before" }
+        let inUse = fastChecked ? fast.name : "as before, \(fast.name) not in use"
+        return fastNote.isEmpty ? inUse : "\(inUse) (\(fastNote))"
     }
 
     /// Hands a picture to the network. While the last one hasn't been accepted yet (a Wi-Fi stall), the new
@@ -535,6 +595,172 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 }
 
 // =============================================================================
+//  Faster ways to make the PC's picture. Options, off by default.
+//
+//  Today each picture goes to the graphics chip and back before the JPEG encoder gets it. All that trip does is
+//  apply a brightness curve (the camera's to sRGB), so a 256-entry table can do it. The table isn't guessed: a
+//  grey ramp is sent once through today's conversion on this phone and read back. In the lab's recordings the
+//  tracker's angles and shake with such a table were the same as with today's pictures.
+// =============================================================================
+private protocol FastJPEG: AnyObject {
+    var name: String { get }
+    var number: UInt32 { get }                       // in the timing log
+    var cameraFormat: OSType { get }                 // what the camera should deliver
+    /// `ready` is called when the picture is ready for the encoder (for the timing log).
+    func jpeg(_ camera: CVPixelBuffer, quality: CGFloat, ready: () -> Void) -> Data?
+    /// The check found coarser rounding than in today's JPEG.
+    func raiseQuality()
+}
+
+private final class DirectJPEG: FastJPEG {
+    let name = "Direct"
+    let number: UInt32 = 1
+    let cameraFormat = kCVPixelFormatType_32BGRA
+    private let context: CIContext
+    private var tone: ToneCurve?
+    private var canvas: Canvas?
+
+    /// Memory for one BGRA picture, reused for all of them.
+    private final class Canvas {
+        let width: Int, height: Int, rowBytes: Int
+        let data: UnsafeMutableRawPointer
+        init(width: Int, height: Int) {
+            self.width = width
+            self.height = height
+            rowBytes = (width * 4 + 63) & ~63
+            data = UnsafeMutableRawPointer.allocate(byteCount: rowBytes * height, alignment: 64)
+        }
+        deinit { data.deallocate() }
+    }
+
+    init(context: CIContext) { self.context = context }
+    func raiseQuality() { }                          // same encoder, same quality value as today
+
+    func jpeg(_ camera: CVPixelBuffer, quality: CGFloat, ready: () -> Void) -> Data? {
+        if tone == nil { tone = ToneCurve(like: camera, context: context) }
+        let width = CVPixelBufferGetWidth(camera), height = CVPixelBufferGetHeight(camera)
+        if canvas?.width != width || canvas?.height != height { canvas = Canvas(width: width, height: height) }
+        guard let tone = tone, let canvas = canvas else { return nil }
+
+        CVPixelBufferLockBaseAddress(camera, .readOnly)
+        var from = vImage_Buffer(data: CVPixelBufferGetBaseAddress(camera), height: vImagePixelCount(height),
+                                 width: vImagePixelCount(width), rowBytes: CVPixelBufferGetBytesPerRow(camera))
+        var to = vImage_Buffer(data: canvas.data, height: vImagePixelCount(height),
+                               width: vImagePixelCount(width), rowBytes: canvas.rowBytes)
+        // The tables go by place in memory: blue, green, red, unused (nil = copied).
+        let error = tone.table.withUnsafeBufferPointer { t in
+            vImageTableLookUp_ARGB8888(&from, &to, t.baseAddress, t.baseAddress, t.baseAddress, nil, vImage_Flags(kvImageNoFlags))
+        }
+        CVPixelBufferUnlockBaseAddress(camera, .readOnly)
+        guard error == kvImageNoError else { return nil }
+
+        let layout = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        guard let provider = CGDataProvider(dataInfo: nil, data: canvas.data, size: canvas.rowBytes * height,
+                                            releaseData: { _, _, _ in }),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: canvas.rowBytes, space: tone.space, bitmapInfo: layout, provider: provider,
+                                  decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        ready()
+        return UIImage(cgImage: image).jpegData(compressionQuality: quality)
+    }
+}
+
+/// What today's path does to brightness, measured on this phone.
+private struct ToneCurve {
+    let table: [UInt8]
+    let space: CGColorSpace
+
+    init?(like camera: CVPixelBuffer, context: CIContext) {
+        var made: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+        guard CVPixelBufferCreate(kCFAllocatorDefault, 256, 16, kCVPixelFormatType_32BGRA, attributes, &made) == kCVReturnSuccess,
+              let ramp = made else { return nil }
+        CVBufferPropagateAttachments(camera, ramp)               // the camera's own colour tags
+        CVPixelBufferLockBaseAddress(ramp, [])
+        guard let base = CVPixelBufferGetBaseAddress(ramp) else {
+            CVPixelBufferUnlockBaseAddress(ramp, [])
+            return nil
+        }
+        let rowBytes = CVPixelBufferGetBytesPerRow(ramp)
+        for y in 0..<16 {
+            let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<256 {
+                let grey = UInt8(x)
+                row[4 * x] = grey; row[4 * x + 1] = grey; row[4 * x + 2] = grey; row[4 * x + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(ramp, [])
+
+        let image = CIImage(cvPixelBuffer: ramp)
+        guard let result = context.createCGImage(image, from: image.extent), let space = result.colorSpace,
+              result.bitsPerComponent == 8, result.bitsPerPixel == 32, let cfData = result.dataProvider?.data else { return nil }
+        let bytes = [UInt8](cfData as Data)
+        let start = 8 * result.bytesPerRow                       // a row in the middle
+        guard bytes.count >= start + 4 * 256 else { return nil }
+        // Byte 1 of 4 is a colour in every layout, and a grey's three colours are equal.
+        table = (0..<256).map { bytes[start + 4 * $0 + 1] }
+        self.space = space
+    }
+}
+
+/// Is the fast picture as good as the normal one: same size, same colours and brightness, no coarser rounding?
+private func compareJPEGs(_ fast: Data?, _ normal: Data) -> (same: Bool, coarser: Bool, note: String) {
+    guard let fast = fast else { return (false, false, "no picture") }
+    guard let a = SmallCopy(fast), let b = SmallCopy(normal),
+          let stepsA = roundingSteps(fast), let stepsB = roundingSteps(normal) else { return (false, false, "not readable") }
+    guard a.width == b.width, a.height == b.height else { return (false, false, "other size") }
+    var sums = [0, 0, 0]
+    for i in 0..<a.pixels.count where i % 4 < 3 { sums[i % 4] += abs(Int(a.pixels[i]) - Int(b.pixels[i])) }
+    let difference = Double(sums.max() ?? 0) / 4096
+    // In the lab's recordings a correct picture differs by under 0.1 levels, a wrong brightness curve by 8 or more.
+    return (difference < 5, stepsA > stepsB, String(format: "differs by %.1f, steps %ld/%ld", difference, stepsA, stepsB))
+}
+
+/// A JPEG shrunk to 64x64, red, green, blue, unused.
+private struct SmallCopy {
+    let width: Int, height: Int
+    let pixels: [UInt8]
+
+    init?(_ jpeg: Data) {
+        guard let image = UIImage(data: jpeg)?.cgImage else { return nil }
+        width = image.width
+        height = image.height
+        var small = [UInt8](repeating: 0, count: 64 * 64 * 4)
+        let drawn = small.withUnsafeMutableBytes { memory -> Bool in
+            guard let page = CGContext(data: memory.baseAddress, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
+                                       space: CGColorSpaceCreateDeviceRGB(),
+                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            page.interpolationQuality = .medium
+            page.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+            return true
+        }
+        guard drawn else { return nil }
+        pixels = small
+    }
+}
+
+/// Sum of a JPEG's brightness rounding steps (bigger = coarser). nil if the header lacks what the PC's decoder needs.
+private func roundingSteps(_ jpeg: Data) -> Int? {
+    let b = [UInt8](jpeg.prefix(16384))
+    var i = 2
+    var sum: Int?
+    var codeTables = false
+    while i + 4 <= b.count, b[i] == 0xFF {
+        let marker = b[i + 1]
+        let length = Int(b[i + 2]) * 256 + Int(b[i + 3])
+        if marker == 0xDA { return codeTables ? sum : nil }                 // the picture data starts here
+        if marker == 0xC4 { codeTables = true }
+        if marker == 0xDB, i + 69 <= b.count, b[i + 4] == 0 {               // table 0 = brightness, 64 steps
+            var total = 0
+            for k in (i + 5)..<(i + 69) { total += Int(b[k]) }
+            sum = total
+        }
+        i += 2 + length
+    }
+    return nil
+}
+
+// =============================================================================
 //  TimingLog: where a picture's time goes on the phone, by the phone's own clock. Optional.
 //
 //  Off (the default): no object of this class exists and nothing below runs.
@@ -556,6 +782,7 @@ private struct PictureTimes {
     var drawn = 0.0         // ready for the JPEG encoder
     var encoded = 0.0       // JPEG done
     var waited = false      // the previous send wasn't accepted yet
+    var path: UInt32 = 0    // 0 = as before, else FastJPEG.number
 }
 
 private final class TimingLog {
@@ -633,7 +860,7 @@ private final class TimingLog {
     }
 
     /// The last second for the phone's own screen (medians, ms), or nil if nothing was sent.
-    func summary(fps: Int, device: AVCaptureDevice?) -> String? {
+    func summary(fps: Int, device: AVCaptureDevice?, path: String) -> String? {
         guard !totals.isEmpty else { return nil }
         func ms(_ v: [Double]) -> String {
             return v.isEmpty ? "-" : String(format: "%.1f", v.sorted()[v.count / 2] * 1000)
@@ -648,6 +875,7 @@ private final class TimingLog {
         lines.append("exposure \(exposure)")
         lines.append("\(fps)/s, sent \(totals.count), heat \(ProcessInfo.processInfo.thermalState.rawValue)")
         lines.append("lost since start: iOS \(lost), network \(skipped)")
+        lines.append("path: \(path)")
         inIOS.removeAll(); drawing.removeAll(); encoding.removeAll()
         waits.removeAll(); accepting.removeAll(); totals.removeAll(); bytes = 0
         return lines.joined(separator: "\n")
@@ -687,13 +915,13 @@ private final class TimingLog {
         b.addLE(iso.bitPattern)                                               // 104
         b.addLE(offset.bitPattern)                                            // 108
         b.addLE(UInt32(jpegBytes))                                            // 112
-        b.addLE(UInt32(t.waited ? 2 : 0))                                     // 116 bit 1 = waited for the previous send
+        b.addLE(UInt32(t.waited ? 2 : 0) | t.path << 4)                       // 116 bit 1 = waited, bits 4-5 = path
         b.addLE(made.bitPattern)                                              // 120 record made, just before the send
         return TimingLog.block(kind: 1, body: b)
     }
 
     func stateBlock(device: AVCaptureDevice, connection: AVCaptureConnection, output: AVCaptureVideoDataOutput,
-                    sampleBuffer: CMSampleBuffer, quality: CGFloat, usb: Bool, previewOn: Bool) -> Data {
+                    sampleBuffer: CMSampleBuffer, quality: CGFloat, usb: Bool, previewOn: Bool, path: String) -> Data {
         var u = utsname()
         uname(&u)
         let model = withUnsafeBytes(of: &u.machine) { raw -> String in
@@ -735,6 +963,9 @@ private final class TimingLog {
         t.append("quality=\(quality)")
         t.append("usb=\(usb)")
         t.append("preview=\(previewOn)")
+        t.append("path=\(path)")
+        t.append("exposure_max_s=\(CMTimeGetSeconds(device.activeMaxExposureDuration))")
+        t.append("wifi_priority=\(UserDefaults.standard.bool(forKey: "wifi_priority"))")
         return TimingLog.block(kind: 2, body: Data(t.joined(separator: "\n").utf8))
     }
 }

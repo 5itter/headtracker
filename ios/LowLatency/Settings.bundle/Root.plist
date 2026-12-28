@@ -10,7 +10,7 @@
 			<key>Title</key>
 			<string>Low-latency test</string>
 			<key>FooterText</key>
-			<string>Shows on the phone how long each step takes, and adds the numbers to the stream. Nothing is stored on the phone. Stop and start the camera after a change.</string>
+			<string>Shows on the phone how long each step takes, and adds the numbers to the stream. Nothing is stored on the phone. After a change: close the app completely and open it again.</string>
 		</dict>
 		<dict>
 			<key>Type</key>
@@ -19,6 +19,76 @@
 			<string>Timing log</string>
 			<key>Key</key>
 			<string>timing_log</string>
+			<key>DefaultValue</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
+			<string>Things to try</string>
+			<key>FooterText</key>
+			<string>All off = the picture is made exactly as in the normal app. Change one at a time, then close the app completely and open it again.</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Title</key>
+			<string>Picture path</string>
+			<key>Key</key>
+			<string>picture_path</string>
+			<key>DefaultValue</key>
+			<integer>0</integer>
+			<key>Titles</key>
+			<array>
+				<string>As before</string>
+				<string>Direct</string>
+			</array>
+			<key>Values</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Title</key>
+			<string>Longest exposure</string>
+			<key>Key</key>
+			<string>exposure_limit</string>
+			<key>DefaultValue</key>
+			<integer>0</integer>
+			<key>Titles</key>
+			<array>
+				<string>No limit</string>
+				<string>1/100 s</string>
+				<string>1/120 s</string>
+			</array>
+			<key>Values</key>
+			<array>
+				<integer>0</integer>
+				<integer>100</integer>
+				<integer>120</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>HDR video off</string>
+			<key>Key</key>
+			<string>hdr_off</string>
+			<key>DefaultValue</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>Wi-Fi priority</string>
+			<key>Key</key>
+			<string>wifi_priority</string>
 			<key>DefaultValue</key>
 			<false/>
 		</dict>
