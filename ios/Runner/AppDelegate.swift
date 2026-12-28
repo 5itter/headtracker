@@ -8,6 +8,7 @@ import CoreVideo
 import CoreMotion
 import ImageIO
 import Accelerate
+import VideoToolbox
 
 // =============================================================================
 //  CameraStreamer — STRICT 60fps front‑camera streamer.
@@ -217,6 +218,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let options = UserDefaults.standard
         switch options.integer(forKey: "picture_path") {
         case 1:  fast = DirectJPEG(context: ciContext)
+        case 2:  fast = VideoEncoderJPEG(context: ciContext)
         default: fast = nil
         }
         fastChecked = false; fastTries = 0; fastNote = ""; picturesMade = 0
@@ -665,6 +667,111 @@ private final class DirectJPEG: FastJPEG {
     }
 }
 
+/// Apple's video encoder makes the JPEG from the camera's own format, so the picture is never converted to BGRA.
+/// Whether this phone has a chip for it, and whether it is faster, only the timing log can tell.
+private final class VideoEncoderJPEG: FastJPEG {
+    let name = "Video encoder"
+    let number: UInt32 = 2
+    let cameraFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+    private let context: CIContext
+    private var tone: ToneCurve?
+    private var encoder: VTCompressionSession?
+    private var copy: CVPixelBuffer?                 // the camera's picture with today's brightness
+    private var extraQuality: Float = 0              // Apple's two encoders needn't mean the same by "0.5"
+    private var qualityInUse: Float = -1
+    private var count: Int64 = 0
+
+    private final class Box { var jpeg: Data? }
+
+    init(context: CIContext) { self.context = context }
+    deinit { if let encoder = encoder { VTCompressionSessionInvalidate(encoder) } }
+    func raiseQuality() { extraQuality += 0.1 }
+
+    func jpeg(_ camera: CVPixelBuffer, quality: CGFloat, ready: () -> Void) -> Data? {
+        if tone == nil { tone = ToneCurve(like: camera, context: context) }
+        guard let tone = tone, prepare(like: camera), let encoder = encoder, let copy = copy else { return nil }
+        let wanted = min(1, Float(quality) + extraQuality)
+        if wanted != qualityInUse {
+            guard VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_Quality,
+                                       value: NSNumber(value: wanted)) == noErr else { return nil }
+            qualityInUse = wanted
+        }
+
+        CVPixelBufferLockBaseAddress(camera, .readOnly)
+        CVPixelBufferLockBaseAddress(copy, [])
+        var brightness = plane(camera, 0), newBrightness = plane(copy, 0)
+        var colour = plane(camera, 1), newColour = plane(copy, 1)
+        let first = tone.table.withUnsafeBufferPointer { t in
+            vImageTableLookUp_Planar8(&brightness, &newBrightness, t.baseAddress!, vImage_Flags(kvImageNoFlags))
+        }
+        let second = vImageCopyBuffer(&colour, &newColour, 2, vImage_Flags(kvImageNoFlags))
+        CVPixelBufferUnlockBaseAddress(copy, [])
+        CVPixelBufferUnlockBaseAddress(camera, .readOnly)
+        guard first == kvImageNoError, second == kvImageNoError else { return nil }
+        ready()
+
+        let box = Box()
+        count += 1
+        let started = VTCompressionSessionEncodeFrame(encoder, imageBuffer: copy,
+                                                      presentationTimeStamp: CMTimeMake(value: count, timescale: 60),
+                                                      duration: .invalid, frameProperties: nil,
+                                                      infoFlagsOut: nil) { status, _, sample in
+            guard status == noErr, let sample = sample, let block = CMSampleBufferGetDataBuffer(sample) else { return }
+            let size = CMBlockBufferGetDataLength(block)
+            guard size > 4 else { return }
+            var data = Data(count: size)
+            let copied = data.withUnsafeMutableBytes { memory in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: memory.baseAddress!)
+            }
+            guard copied == noErr else { return }
+            // Some encoders pad the end. The end marker has to come last.
+            while data.count > 4, !(data[data.count - 2] == 0xFF && data[data.count - 1] == 0xD9) { data.removeLast() }
+            box.jpeg = data
+        }
+        // Waits until this picture is done; nothing else is ever under way.
+        guard started == noErr,
+              VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) == noErr else { return nil }
+        return box.jpeg
+    }
+
+    private func plane(_ picture: CVPixelBuffer, _ i: Int) -> vImage_Buffer {
+        return vImage_Buffer(data: CVPixelBufferGetBaseAddressOfPlane(picture, i),
+                             height: vImagePixelCount(CVPixelBufferGetHeightOfPlane(picture, i)),
+                             width: vImagePixelCount(CVPixelBufferGetWidthOfPlane(picture, i)),
+                             rowBytes: CVPixelBufferGetBytesPerRowOfPlane(picture, i))
+    }
+
+    /// The encoder and our copy, made for this picture size (it changes when the phone is turned).
+    private func prepare(like camera: CVPixelBuffer) -> Bool {
+        let width = CVPixelBufferGetWidth(camera), height = CVPixelBufferGetHeight(camera)
+        if let copy = copy, encoder != nil,
+           CVPixelBufferGetWidth(copy) == width, CVPixelBufferGetHeight(copy) == height { return true }
+        if let old = encoder { VTCompressionSessionInvalidate(old) }
+        encoder = nil
+        copy = nil
+        qualityInUse = -1
+        guard CVPixelBufferGetPixelFormatType(camera) == cameraFormat else { return false }
+
+        var madeBuffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, cameraFormat, attributes, &madeBuffer) == kCVReturnSuccess,
+              let buffer = madeBuffer else { return false }
+        CVBufferPropagateAttachments(camera, buffer)
+
+        var madeSession: VTCompressionSession?
+        guard VTCompressionSessionCreate(allocator: kCFAllocatorDefault, width: Int32(width), height: Int32(height),
+                                         codecType: kCMVideoCodecType_JPEG, encoderSpecification: nil,
+                                         imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
+                                         refcon: nil, compressionSessionOut: &madeSession) == noErr,
+              let session = madeSession else { return false }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+        encoder = session
+        copy = buffer
+        return true
+    }
+}
+
 /// What today's path does to brightness, measured on this phone.
 private struct ToneCurve {
     let table: [UInt8]
@@ -712,7 +819,8 @@ private func compareJPEGs(_ fast: Data?, _ normal: Data) -> (same: Bool, coarser
     var sums = [0, 0, 0]
     for i in 0..<a.pixels.count where i % 4 < 3 { sums[i % 4] += abs(Int(a.pixels[i]) - Int(b.pixels[i])) }
     let difference = Double(sums.max() ?? 0) / 4096
-    // In the lab's recordings a correct picture differs by under 0.1 levels, a wrong brightness curve by 8 or more.
+    // In the lab's recordings Direct's picture differs by under 0.1 levels, the video encoder's by about 2 (more in
+    // very colourful scenes), a picture with a wrong brightness curve by 8 or more.
     return (difference < 5, stepsA > stepsB, String(format: "differs by %.1f, steps %ld/%ld", difference, stepsA, stepsB))
 }
 
