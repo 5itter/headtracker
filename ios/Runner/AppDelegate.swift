@@ -30,6 +30,10 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     var previewEnabled = false                       // on-phone live preview (throttled)
     var onPreview: ((Data) -> Void)?
     private var lastPreview = Date(timeIntervalSince1970: 0)
+    // The phone's own preview is made here, never on camQueue: there it held up every fifth picture for the PC.
+    private let previewQueue = DispatchQueue(label: "simtrack.camera.preview", qos: .utility)
+    private let previewContext = CIContext(options: [.priorityRequestLow: true])
+    private var previewBusy = false                  // camQueue only: one preview at a time, the rest are skipped
 
     private var watchdog: DispatchSourceTimer?       // auto-reconnect when not connected
     private var lastConnected = Date()
@@ -422,40 +426,41 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
         }
 
-        // Decode once, reuse for both the (throttled) on-phone preview and the PC stream.
+        // The PC's picture first; the phone's own preview gets what time is left.
+        if isReady && !isSending { sendPicture(pixelBuffer) }
+
         let nowTs = Date()
-        let streamDue  = isReady && !isSending
-        let previewDue = previewEnabled && nowTs.timeIntervalSince(lastPreview) >= 0.08   // ~12fps preview
-        guard streamDue || previewDue else { return }
-
-        // --- robust JPEG via UIImage (works every time) ---
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
-        let uiImage = UIImage(cgImage: cgImage)
-
-        if previewDue {
+        if previewEnabled && !previewBusy && nowTs.timeIntervalSince(lastPreview) >= 0.08 {   // ~12fps preview
             lastPreview = nowTs
-            // The preview is a SEPARATE, smaller copy just for the phone screen — NOT what the PC gets
-            // (the PC receives the full-resolution stream below). Downscale to ~640px at decent quality
-            // so it looks clean for framing while keeping the platform channel light.
-            let targetW: CGFloat = 640
-            let s = min(1.0, targetW / max(uiImage.size.width, 1))
-            let previewImg: UIImage
-            if s < 1.0 {
-                let sz = CGSize(width: uiImage.size.width * s, height: uiImage.size.height * s)
-                let fmt = UIGraphicsImageRendererFormat.default(); fmt.scale = 1
-                previewImg = UIGraphicsImageRenderer(size: sz, format: fmt).image { _ in
-                    uiImage.draw(in: CGRect(origin: .zero, size: sz))
+            previewBusy = true
+            previewQueue.async {
+                let jpeg = self.previewJPEG(pixelBuffer)
+                self.camQueue.async { self.previewBusy = false }
+                DispatchQueue.main.async {
+                    // Stopped or hidden meanwhile: showing it now would leave an old picture on the screen.
+                    if let jpeg = jpeg, self.streaming, self.previewEnabled { self.onPreview?(jpeg) }
                 }
-            } else {
-                previewImg = uiImage
-            }
-            if let pj = previewImg.jpegData(compressionQuality: 0.55) {
-                DispatchQueue.main.async { self.onPreview?(pj) }
             }
         }
+    }
 
-        guard streamDue, let jpegData = uiImage.jpegData(compressionQuality: jpegQuality) else { return }
+    /// The preview is a SEPARATE, smaller copy just for the phone screen — NOT what the PC gets (the PC
+    /// receives the full-resolution stream). ~640px wide at decent quality looks clean for framing and
+    /// keeps the platform channel light.
+    private func previewJPEG(_ pixelBuffer: CVPixelBuffer) -> Data? {
+        let full = CIImage(cvPixelBuffer: pixelBuffer)
+        let s = min(1.0, 640 / max(full.extent.width, 1))
+        let small = full.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        let area = CGRect(x: 0, y: 0, width: floor(small.extent.width), height: floor(small.extent.height))
+        guard let cgImage = previewContext.createCGImage(small, from: area) else { return nil }
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.55)
+    }
+
+    private func sendPicture(_ pixelBuffer: CVPixelBuffer) {
+        // --- robust JPEG via UIImage (works every time) ---
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+              let jpegData = UIImage(cgImage: cgImage).jpegData(compressionQuality: jpegQuality) else { return }
 
         var header = Data(count: 4)
         let len = UInt32(jpegData.count)
