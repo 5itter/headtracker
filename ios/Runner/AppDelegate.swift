@@ -20,7 +20,8 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var listener: NWListener?            // USB mode: the phone is the server
     private var useUsb = false
     private var isReady = false
-    private var isSending = false
+    private var isSending = false                // one picture at a time is with the network ...
+    private var waiting: Data?                   // ... and the newest one made meanwhile waits here (camQueue only)
     private var streaming = false
 
     private var device: AVCaptureDevice?
@@ -154,9 +155,12 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             self.listener = nil
             self.listenerReady = false
             self.isReady = false
-            self.isSending = false
+            self.forgetSends()
         }
     }
+
+    /// The connection is gone or replaced. What was under way on the old one must not block the new one.
+    private func forgetSends() { isSending = false; waiting = nil }
 
     /// Live zoom while streaming — applied straight to the active capture device.
     func setZoom(_ z: CGFloat) {
@@ -304,6 +308,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
         }
         connection = conn
+        forgetSends()
         conn.start(queue: camQueue)
     }
 
@@ -356,6 +361,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             self.connection?.cancel()
             self.isReady = false
             self.connection = conn
+            self.forgetSends()
             conn.stateUpdateHandler = { [weak self] state in
                 guard let self = self else { return }
                 switch state {
@@ -427,7 +433,7 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
 
         // The PC's picture first; the phone's own preview gets what time is left.
-        if isReady && !isSending { sendPicture(pixelBuffer) }
+        if isReady, let jpeg = pcJPEG(pixelBuffer) { send(jpeg) }
 
         let nowTs = Date()
         if previewEnabled && !previewBusy && nowTs.timeIntervalSince(lastPreview) >= 0.08 {   // ~12fps preview
@@ -456,11 +462,20 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.55)
     }
 
-    private func sendPicture(_ pixelBuffer: CVPixelBuffer) {
+    private func pcJPEG(_ pixelBuffer: CVPixelBuffer) -> Data? {
         // --- robust JPEG via UIImage (works every time) ---
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
-              let jpegData = UIImage(cgImage: cgImage).jpegData(compressionQuality: jpegQuality) else { return }
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return nil }
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: jpegQuality)
+    }
+
+    /// Hands a picture to the network. While the last one hasn't been accepted yet (a Wi-Fi stall), the new
+    /// one waits, a newer one replaces it, and it goes out the moment the network is free. Never more than
+    /// one: older pictures are worthless to the tracker. (It used to be dropped, so the PC had to wait for
+    /// the camera's next picture and its encoding on top of the stall.)
+    private func send(_ jpegData: Data) {
+        guard let conn = connection else { return }
+        if isSending { waiting = jpegData; return }
 
         var header = Data(count: 4)
         let len = UInt32(jpegData.count)
@@ -470,8 +485,12 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         header[3] = UInt8(len & 0xff)
 
         isSending = true
-        self.connection?.send(content: header + jpegData, completion: .contentProcessed { [weak self] _ in
-            self?.isSending = false
+        conn.send(content: header + jpegData, completion: .contentProcessed { [weak self, weak conn] _ in
+            // A late report from a connection that has been replaced says nothing about the new one.
+            guard let self = self, let conn = conn, conn === self.connection else { return }
+            self.isSending = false
+            let next = self.waiting; self.waiting = nil
+            if let next = next, self.isReady { self.send(next) }
         })
 
         frameCount += 1
