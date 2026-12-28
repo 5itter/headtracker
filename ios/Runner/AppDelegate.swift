@@ -251,6 +251,9 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                         device.activeMaxExposureDuration = longest
                     }
                 }
+                // Measure the light again at every start; the lock below comes 0.8 s later.
+                if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+                if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
                 device.unlockForConfiguration()
             } catch { }
         }
@@ -324,8 +327,9 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let params = NWParameters(tls: nil, tcp: tcp)
         if UserDefaults.standard.bool(forKey: "wifi_priority") { params.serviceClass = .interactiveVideo }
         let conn = NWConnection(host: host, port: nwPort, using: params)
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            // A late report from a connection that has been replaced says nothing about the new one.
+            guard let self = self, let conn = conn, conn === self.connection else { return }
             switch state {
             case .ready:
                 self.isReady = true
@@ -334,8 +338,8 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 self.isReady = false
                 DispatchQueue.main.async { self.onStatus?("Can't reach PC: \(err) — check IP / desktop netcam / Local Network permission") }
             case .failed(let err):
-                self.isReady = false; self.streaming = false
-                DispatchQueue.main.async { self.onStatus?("Connection failed: \(err)"); self.onStopped?() }
+                self.isReady = false                 // the camera keeps running and the watchdog dials again
+                DispatchQueue.main.async { self.onStatus?("Connection lost: \(err) — reconnecting…") }
             case .cancelled:
                 self.isReady = false
             default: break
@@ -576,10 +580,11 @@ final class CameraStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         header[3] = UInt8(len & 0xff)
 
         isSending = true
-        conn.send(content: header + message, completion: .contentProcessed { [weak self, weak conn] _ in
+        conn.send(content: header + message, completion: .contentProcessed { [weak self, weak conn] error in
             // A late report from a connection that has been replaced says nothing about the new one.
             guard let self = self, let conn = conn, conn === self.connection else { return }
             self.isSending = false
+            if error != nil { self.isReady = false }     // broken: the watchdog (Wi-Fi) or the PC (USB) connects again
             self.timing?.accepted(number)
             let next = self.waiting; self.waiting = nil
             if let next = next, self.isReady { self.send(next.jpeg, next.times) }
